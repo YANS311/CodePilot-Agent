@@ -1,23 +1,17 @@
 ---
 name: test-debugging
-description: Isolate flaky or failing tests, analyze stack traces, and systematically eliminate test failures.
-version: 1.0.0
-tags: [testing, debugging, pytest, failure-isolation]
+description: Reproduce failing or flaky tests, fix their cause, and verify the same behavior after the change.
+metadata:
+  version: "1.1.0"
+  tags: "testing, debugging, pytest, failure-isolation"
 ---
 
-# Procedural Knowledge: Test Debugging Workflow
+# Test debugging
 
-When debugging complex test failures or assertion mismatches:
+1. Reproduce the failure with the narrowest relevant test target. Save the command, exit status, and failing assertion or traceback. For flaky behavior, keep the conditions and retry count visible.
+2. Separate test collection and environment failures from behavior failures. When an existing change is under review, compare the same target in an unchanged checkout under the same environment. Preserve any user changes.
+3. Identify the intended observable behavior. Fix the implementation when it violates that behavior. Change the test or fixture only when its expectation or setup is wrong. Keep the original regression assertion unless the contract itself changes.
+4. Rerun the same target after the edit. Expand to a nearby suite when the changed code is shared. Bound retries and report a remaining failure with its evidence when the available budget or evidence is exhausted.
+5. Record the baseline result, the diff, and the after-change result. If a fixture or assertion changed, explain which observation establishes the intended behavior.
 
-## Phase 1: Isolated Test Execution
-1. Run only the specific failing test function with verbose output: `run_tests(target="path/to/test_file.py::test_name")`.
-2. Inspect the exact assertion error, expected vs actual values, and stack trace line numbers.
-
-## Phase 2: Failure Clustering & Hypothesis
-1. Check if multiple tests fail due to the same underlying mock or environment dependency.
-2. Determine if the failure is caused by code defect, fixture setup mismatch, or environment state.
-
-## Phase 3: Surgical Fix & Re-run Loop
-1. Modify the test fixture or implementation file using surgical `code_edit`.
-2. Immediately rerun the isolated test to verify resolution.
-3. Once the single test passes, run the entire test module to ensure no collateral breaks.
+For Python pytest, a focused target looks like `tests/test_file.py::test_name`. See the [pytest notes](references/pytest_common_pitfalls.md) when collection, imports, or fixture setup fail.
