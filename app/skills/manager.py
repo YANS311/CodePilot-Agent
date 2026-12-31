@@ -14,13 +14,14 @@ from app.skills.models import Skill, SkillMetadata
 from app.skills.selector import SkillSelector
 
 logger = logging.getLogger(__name__)
+_BUILT_IN_SKILLS_DIR = Path(__file__).resolve().parents[2] / "skills"
 
 
 class SkillManager:
     """Skill 运行时统一治理中心。"""
 
     def __init__(self, skills_dir: Optional[str | Path] = None) -> None:
-        self.skills_dir = Path(skills_dir or "skills")
+        self.skills_dir = _BUILT_IN_SKILLS_DIR if skills_dir is None else Path(skills_dir)
         self._metadata_cache: Dict[str, SkillMetadata] = {}
         self._loaded_skills: Dict[str, Skill] = {}
         self.refresh_skills()

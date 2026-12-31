@@ -90,6 +90,24 @@ and logs private: current startup logging includes an API-key prefix and require
 hardening before public deployment. CI mode uses deterministic mocks, not a real
 model benchmark. Docker and community MCP checks have optional external dependencies.
 
+## Reusable workflows
+
+| Skill | Use it for |
+|---|---|
+| [`test-debugging`](skills/test-debugging/SKILL.md) | Reproduce a failing test, fix the cause, and rerun the same check. |
+| [`result-verification`](skills/result-verification/SKILL.md) | Inspect a delivered change and independently check its acceptance criteria. |
+| [`checkpoint-recovery`](skills/checkpoint-recovery/SKILL.md) | Find the last confirmed state after an interruption and decide whether the task can resume. |
+
+Name a Skill in the CodePilot task, for example “Use result-verification to check
+this patch.” To reuse a workflow in another host that supports this Skill format,
+copy the whole Skill directory to that host's library. CodePilot's resume API
+remains opt-in and requires a compatible checkpoint. See [Checkpoint / Resume](docs/checkpoint_resume.md).
+
+The [offline benchmark](docs/harness_benchmark_report.md#verification-comparison-simulated)
+uses scripted model responses and real pytest to exercise a correct first edit,
+successful repair after a failed verification, and failure after the retry budget
+is exhausted. Each case has a separate final acceptance check.
+
 ## Reproducible Evaluation
 
 Use the repository's configured conda environment on this workstation:

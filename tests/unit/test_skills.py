@@ -71,8 +71,41 @@ Execute carefully.
         assert "Available Domain References" in prompt_str
         assert "owasp_cwe_cheatsheet.md" in prompt_str
 
+    def test_test_debugging_keeps_catalog_metadata_and_tag_routing(self):
+        manager = SkillManager(skills_dir=PROJECT_ROOT / "skills")
+
+        skill = manager.match_and_load_for_task("Help with testing")
+
+        assert skill is not None and skill.name == "test-debugging"
+        assert skill.metadata.tags == ["testing", "debugging", "pytest", "failure-isolation"]
+        assert skill.metadata.version == "1.1.0"
+
 
 class TestSkillSelectorAndProgressiveDisclosure:
+    def test_checkpoint_recovery_is_available_outside_project_root(self, monkeypatch, tmp_path):
+        monkeypatch.chdir(tmp_path)
+        manager = SkillManager()
+
+        skill = manager.match_and_load_for_task(
+            "Use checkpoint-recovery to review an interrupted coding task"
+        )
+        assert skill is not None
+        assert skill.name == "checkpoint-recovery"
+
+    def test_explicit_relative_skill_directory_is_resolved_from_caller(self, monkeypatch, tmp_path):
+        skill_dir = tmp_path / "custom" / "workspace-check"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: workspace-check\ndescription: Check this workspace.\n---\nInspect the workspace.",
+            encoding="utf-8",
+        )
+        monkeypatch.chdir(tmp_path)
+
+        manager = SkillManager(skills_dir="custom")
+
+        assert manager.get_skill("workspace-check") is not None
+        assert manager.get_skill("checkpoint-recovery") is None
+
     def test_skill_selection_bug_fix(self):
         skills_dir = PROJECT_ROOT / "skills"
         mgr = SkillManager(skills_dir=skills_dir)
@@ -82,6 +115,48 @@ class TestSkillSelectorAndProgressiveDisclosure:
         assert skill is not None
         assert skill.name == "bug-fix"
         assert "Procedural Knowledge: Bug Fixing Workflow" in skill.instructions
+
+    @pytest.mark.parametrize(("task", "expected"), [
+        ("Investigate a flaky pytest failure", "test-debugging"),
+        ("修复测试，定位 pytest 中错误的 fixture", "test-debugging"),
+        ("Verify test results with pytest against the agreed acceptance criteria", "result-verification"),
+        ("独立核验测试结果，检查交付证据", "result-verification"),
+    ])
+    def test_routes_test_repair_and_result_verification_separately(self, task, expected):
+        manager = SkillManager(skills_dir=PROJECT_ROOT / "skills")
+
+        skill = manager.match_and_load_for_task(task)
+
+        assert skill is not None
+        assert skill.name == expected
+
+    @pytest.mark.parametrize(("task", "expected"), [
+        (
+            "部署机重启前任务写了文件，但工具结果没落盘。先核对哪些操作已经执行，再判断能不能从检查点继续。",
+            "checkpoint-recovery",
+        ),
+        (
+            "The agent crashed after editing a file. Inspect its saved checkpoint and decide "
+            "whether it is safe to resume without replaying the write.",
+            "checkpoint-recovery",
+        ),
+        ("修复测试：fixture 没有回收临时目录，保持原来的断言。", "test-debugging"),
+        ("对这个现成补丁做只读验收。作者说全过，自己跑一遍指定测试并给出退出码。", "result-verification"),
+        ("请用checkpoint-recovery检查中断的任务", "checkpoint-recovery"),
+        ("请用result-verification核验这次交付", "result-verification"),
+        (
+            "Use result-verification to review the diff and check the failing test, "
+            "the pytest assertion traceback and the exit code.",
+            "result-verification",
+        ),
+        ("Print the label my-checkpoint-recovery-preview.", None),
+    ])
+    def test_routes_recovery_and_read_only_acceptance(self, task, expected):
+        manager = SkillManager(skills_dir=PROJECT_ROOT / "skills")
+
+        skill = manager.match_and_load_for_task(task)
+
+        assert (skill.name if skill else None) == expected
 
     def test_skill_selection_code_review(self):
         skills_dir = PROJECT_ROOT / "skills"

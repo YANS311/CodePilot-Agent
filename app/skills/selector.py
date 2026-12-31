@@ -45,6 +45,19 @@ _SKILL_KEYWORD_RULES: Dict[str, List[str]] = {
 }
 
 
+_TASK_INTENT_PHRASES = {
+    "checkpoint-recovery": [
+        "saved checkpoint", "resume from a checkpoint", "resume from checkpoint",
+        "检查点继续", "从检查点恢复", "恢复中断的任务",
+    ],
+    "test-debugging": ["修复测试"],
+    "result-verification": [
+        "verify test results", "independent verification", "independent acceptance check",
+        "核验测试结果", "检查交付证据", "只读验收",
+    ],
+}
+
+
 def _contains_keyword(text: str, kw: str) -> bool:
     """检查文本中是否包含关键词。对纯英文单词采用词边界匹配，避免如 capital 误匹配 api。"""
     kw = kw.strip().lower()
@@ -61,6 +74,24 @@ def _contains_keyword(text: str, kw: str) -> bool:
     return kw in text
 
 
+def _named_skill(text: str, skills: Dict[str, SkillMetadata]) -> Optional[SkillMetadata]:
+    """Prefer an exact skill ID to its spaced alias, then use the first mention."""
+    for spaced_alias in (False, True):
+        matches = []
+        for name, skill in skills.items():
+            normalized = name.lower()
+            if spaced_alias and "-" not in normalized:
+                continue
+            label = normalized.replace("-", " ") if spaced_alias else normalized
+            # Han text can touch an ID, but a longer ASCII identifier cannot contain it.
+            match = re.search(rf"(?<![a-z0-9_-]){re.escape(label)}(?![a-z0-9_-])", text)
+            if match:
+                matches.append((match.start(), skill))
+        if matches:
+            return min(matches, key=lambda item: item[0])[1]
+    return None
+
+
 class SkillSelector:
     """任务与 Skill 匹配选择器。"""
 
@@ -75,22 +106,23 @@ class SkillSelector:
             return None
 
         task_lower = task.lower()
+        named = _named_skill(task_lower, available_skills)
+        if named is not None:
+            return named
         best_skill: Optional[SkillMetadata] = None
         highest_score = 0
 
         for skill_name, meta in available_skills.items():
             score = 0
-            # 1. 显式技能名提及
-            if _contains_keyword(task_lower, skill_name) or _contains_keyword(task_lower, skill_name.replace("-", " ")):
-                score += 10
-
-            # 2. 规则关键词匹配
-            rules = _SKILL_KEYWORD_RULES.get(skill_name, [])
-            for kw in rules:
+            # A specific workflow phrase outweighs a generic keyword and its matching tag.
+            for phrase in _TASK_INTENT_PHRASES.get(skill_name, []):
+                if _contains_keyword(task_lower, phrase):
+                    score += 6
+            for kw in _SKILL_KEYWORD_RULES.get(skill_name, []):
                 if _contains_keyword(task_lower, kw):
                     score += 2
 
-            # 3. 标签匹配
+            # 标签匹配
             for tag in meta.tags:
                 if _contains_keyword(task_lower, tag):
                     score += 3
