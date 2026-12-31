@@ -86,10 +86,20 @@ class SkillLoader:
                 frontmatter, _ = cls.parse_frontmatter(content)
                 name = frontmatter.get("name", item.name)
                 description = frontmatter.get("description", f"Procedural skill for {name}")
-                tags = frontmatter.get("tags", [])
+                portable_metadata = frontmatter.get("metadata")
+                if not isinstance(portable_metadata, dict):
+                    portable_metadata = {}
+                # Portable frontmatter stores routing tags as a comma-separated metadata value.
+                portable_tags = portable_metadata.get("tags", "")
+                tags = frontmatter.get("tags")
+                if "tags" not in frontmatter:
+                    tags = (
+                        [tag.strip() for tag in portable_tags.split(",") if tag.strip()]
+                        if isinstance(portable_tags, str) else []
+                    )
                 if isinstance(tags, str):
                     tags = [tags]
-                version = str(frontmatter.get("version", "1.0.0"))
+                version = str(frontmatter.get("version", portable_metadata.get("version", "1.0.0")))
 
                 metadata = SkillMetadata(
                     name=name,
