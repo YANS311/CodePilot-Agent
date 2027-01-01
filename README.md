@@ -140,6 +140,18 @@ solutions; cold-start is separately configurable. Normal ablations do not enable
 checkpoints. Recorded provenance includes source SHA, model category, configuration,
 tool-schema hash, seeds, repetitions and estimated-token semantics.
 
+Each evaluation attempt owns its workspace and removes it when the attempt ends.
+Pytest verification requires a fresh JUnit report, a zero exit code, at least
+one passing test and no reported failures or errors. All-skipped runs and exits
+without a report fail verification.
+
+The Docker runner uses a local pytest image. Build it once with
+`docker build -f Dockerfile.pytest -t codepilot-pytest:local .`. Test containers
+use a read-only workspace, a private report mount and no network. Each attempt
+removes its own container. Local process-tree cleanup is covered on Windows
+and Linux. On hosts without non-reaping process wait support, the local
+runner retains its previous timeout behavior.
+
 ## Reliability And Safety Boundaries
 
 Memory retrieves experience; Context bounds the next request; Checkpoint stores

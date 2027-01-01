@@ -7,17 +7,22 @@
 from __future__ import annotations
 
 import asyncio
-import re
+import logging
+import threading
 import subprocess
 import sys
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Optional
 
+from app.execution._pytest_process import run_owned_pytest
 from app.execution.base import BaseExecutionRunner, ExecutionResult
+from app.execution.pytest_report import read_pytest_counts, verification_error
 
 _MAX_OUTPUT = 50 * 1024  # 50KB
 _TIMEOUT = 30  # seconds
+_logger = logging.getLogger(__name__)
 
 
 class LocalExecutionRunner(BaseExecutionRunner):
@@ -54,17 +59,24 @@ class LocalExecutionRunner(BaseExecutionRunner):
         cmd.extend(["-v", "--tb=short", "--no-header"])
 
         t0 = time.monotonic()
+        cancelled = threading.Event()
+        worker = asyncio.create_task(asyncio.to_thread(_run_with_report, cmd, ws, cancelled))
         try:
-            # 使用同步 subprocess + run_in_executor 避免 Windows ProactorEventLoop 问题
-            result = await asyncio.get_event_loop().run_in_executor(
-                None,
-                lambda: subprocess.run(
-                    cmd,
-                    cwd=str(ws),
-                    capture_output=True,
-                    timeout=_TIMEOUT,
-                ),
-            )
+            result, counts = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            cancelled.set()
+            # The caller owns the workspace and can remove it after we return.
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not worker.cancelled() and (error := worker.exception()) is not None:
+                if not isinstance(error, subprocess.TimeoutExpired):
+                    _logger.error("Failed to clean up cancelled pytest invocation", exc_info=error)
+            raise
         except subprocess.TimeoutExpired:
             duration = int((time.monotonic() - t0) * 1000)
             return ExecutionResult(
@@ -78,33 +90,27 @@ class LocalExecutionRunner(BaseExecutionRunner):
         stdout_str = full_stdout[:_MAX_OUTPUT]
         stderr_str = full_stderr[:_MAX_OUTPUT]
 
-        passed, failed = _parse_summary(full_stdout)
+        passed, failed = counts or (0, 0)
+        error = verification_error(result.returncode, counts)
 
         return ExecutionResult(
-            success=result.returncode == 0,
+            success=result.returncode == 0 and not error,
             return_code=result.returncode,
             stdout=stdout_str,
             stderr=stderr_str,
             duration_ms=duration,
             passed=passed,
             failed=failed,
+            error=error,
         )
 
 
-def _parse_summary(output: str) -> tuple[int, int]:
-    """从 pytest 输出中解析 passed/failed 数量。"""
-    passed = 0
-    failed = 0
-
-    m_passed = re.search(r"(\d+) passed", output)
-    m_failed = re.search(r"(\d+) failed", output)
-    m_errors = re.search(r"(\d+) errors?", output)
-
-    if m_passed:
-        passed = int(m_passed.group(1))
-    if m_failed:
-        failed = int(m_failed.group(1))
-    if m_errors:
-        failed += int(m_errors.group(1))
-
-    return passed, failed
+def _run_with_report(
+    cmd: list[str], workspace: Path, cancelled: threading.Event,
+) -> tuple[subprocess.CompletedProcess[bytes], tuple[int, int] | None]:
+    # Own the report in the subprocess worker so cancellation of the awaiting
+    # coroutine cannot remove the report directory while pytest is writing it.
+    with TemporaryDirectory(prefix="codepilot-pytest-") as directory:
+        report = Path(directory) / "result.xml"
+        result = run_owned_pytest([*cmd, f"--junitxml={report}"], workspace, _TIMEOUT, cancelled)
+        return result, read_pytest_counts(report)

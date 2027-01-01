@@ -223,36 +223,24 @@ class TestEvalPromptContext:
 
 
 class TestWorkspaceIsolation:
-    def test_prepare_creates_independent_workspace(self):
-        runner = EvaluationRunner()
-        task_ws = runner._prepare_workspace("test-isolation")
-        try:
+    def test_prepare_creates_independent_workspace(self, tmp_path):
+        runner = EvaluationRunner(workspace_eval=tmp_path)
+        with runner._task_workspace() as task_ws:
+            assert (task_ws / "examples").is_dir()
+            assert (task_ws / "valid_module.py").is_file()
+
+    def test_cleanup_removes_workspace(self, tmp_path):
+        runner = EvaluationRunner(workspace_eval=tmp_path)
+        with runner._task_workspace() as task_ws:
             assert task_ws.exists()
-            assert task_ws.name == "test-isolation"
-            # 应包含 seed 中的文件
-            assert (task_ws / "examples").exists()
-            assert (task_ws / "valid_module.py").exists()
-        finally:
-            runner._cleanup_workspace("test-isolation")
-
-    def test_cleanup_removes_workspace(self):
-        runner = EvaluationRunner()
-        task_ws = runner._prepare_workspace("test-cleanup")
-        assert task_ws.exists()
-        runner._cleanup_workspace("test-cleanup")
         assert not task_ws.exists()
+        assert list(tmp_path.iterdir()) == []
 
-    def test_independent_workspaces_are_copies(self):
-        runner = EvaluationRunner()
-        ws1 = runner._prepare_workspace("ws-a")
-        ws2 = runner._prepare_workspace("ws-b")
-        try:
-            # 修改 ws1 不应影响 ws2
-            (ws1 / "marker.txt").write_text("from-a", encoding="utf-8")
-            assert not (ws2 / "marker.txt").exists()
-        finally:
-            runner._cleanup_workspace("ws-a")
-            runner._cleanup_workspace("ws-b")
+    def test_independent_workspaces_are_copies(self, tmp_path):
+        runner = EvaluationRunner(workspace_eval=tmp_path)
+        with runner._task_workspace() as ws1, runner._task_workspace() as ws2:
+            (ws1 / "only-here.txt").write_text("A", encoding="utf-8")
+            assert not (ws2 / "only-here.txt").exists()
 
 
 # ═══════════════════════════════════════════
