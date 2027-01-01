@@ -6,16 +6,19 @@
 from __future__ import annotations
 
 import asyncio
-import re
+import logging
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Optional
 
 from app.execution.base import BaseExecutionRunner, ExecutionResult
+from app.execution.pytest_report import read_pytest_counts, verification_error
 
 _MAX_OUTPUT = 50 * 1024  # 50KB
 _TIMEOUT = 30  # seconds
-_DOCKER_IMAGE = "python:3.12-slim"
+_DOCKER_IMAGE = "codepilot-pytest:local"
+_logger = logging.getLogger(__name__)
 
 
 class DockerExecutionRunner(BaseExecutionRunner):
@@ -46,63 +49,100 @@ class DockerExecutionRunner(BaseExecutionRunner):
         # 检查镜像是否存在
         if not await self._image_exists():
             return ExecutionResult(
-                error=f"Docker 镜像 {_DOCKER_IMAGE} 不存在，请先拉取"
+                error=f"Docker 镜像 {_DOCKER_IMAGE} 不存在，请使用 docker build -f Dockerfile.pytest -t codepilot-pytest:local . 构建"
             )
 
-        # 构建 pytest 命令
-        pytest_cmd = "python -m pytest -v --tb=short --no-header"
+        pytest_args = ["-v", "--tb=short", "--no-header", "-p", "no:cacheprovider"]
         if target:
-            # 校验 target 路径安全性
-            target_path = (ws / target).resolve()
-            if not str(target_path).startswith(str(ws)):
+            file_part, separator, node_id = target.partition("::")
+            try:
+                relative = (ws / file_part).resolve().relative_to(ws)
+            except ValueError:
                 return ExecutionResult(error=f"target 路径超出范围 — {target}")
-            pytest_cmd += f" /workspace/{target}"
+            pytest_args.append(f"/workspace/{relative.as_posix()}{separator}{node_id}")
 
-        # docker run 命令
-        cmd = [
-            "docker", "run", "--rm",
-            "--read-only",  # 只读文件系统
-            "--network", "none",  # 无网络
-            "-v", f"{ws}:/workspace:ro",  # 只读挂载
-            "-w", "/workspace",
-            _DOCKER_IMAGE,
-            "sh", "-c", pytest_cmd,
-        ]
-
-        t0 = time.monotonic()
+        cancelled = asyncio.Event()
+        worker = asyncio.create_task(self._run_container(ws, pytest_args, cancelled))
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=_TIMEOUT
-            )
-        except asyncio.TimeoutError:
-            duration = int((time.monotonic() - t0) * 1000)
-            # 超时时尝试杀掉容器
-            if proc and proc.returncode is None:
-                proc.kill()
-            return ExecutionResult(
-                error=f"pytest 执行超时 ({_TIMEOUT}s)",
-                duration_ms=duration,
-            )
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            cancelled.set()
+            while not worker.done():
+                try:
+                    await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not worker.cancelled() and (error := worker.exception()) is not None:
+                _logger.error("Failed to clean up cancelled Docker pytest invocation", exc_info=error)
+            raise
 
-        duration = int((time.monotonic() - t0) * 1000)
-        stdout_str = stdout.decode("utf-8", errors="replace")[:_MAX_OUTPUT]
-        stderr_str = stderr.decode("utf-8", errors="replace")[:_MAX_OUTPUT]
+    async def _run_container(
+        self, ws: Path, pytest_args: list[str], cancelled: asyncio.Event,
+    ) -> ExecutionResult:
+        t0 = time.monotonic()
+        with TemporaryDirectory(prefix="codepilot-docker-pytest-") as directory:
+            cmd = [
+                "docker", "create", "--pull=never",
+                "--read-only", "--network", "none", "--tmpfs", "/tmp",
+                "--mount", f"type=bind,source={ws},target=/workspace,readonly",
+                "--mount", f"type=bind,source={directory},target=/report",
+                "-w", "/workspace", "--entrypoint", "python", _DOCKER_IMAGE,
+                "-m", "pytest", *pytest_args, "--junitxml=/report/result.xml",
+            ]
+            code, out, err = await _docker_command(*cmd)
+            if code:
+                return ExecutionResult(
+                    return_code=code,
+                    stderr=err.decode("utf-8", errors="replace")[:_MAX_OUTPUT],
+                    error="Docker could not create the pytest container",
+                )
+            container = out.decode("ascii").strip()
+            try:
+                if cancelled.is_set():
+                    return ExecutionResult()
+                proc = await _docker_process("docker", "start", "--attach", container)
+                output = asyncio.create_task(proc.communicate())
+                stop = asyncio.create_task(cancelled.wait())
+                try:
+                    finished, _ = await asyncio.wait(
+                        {output, stop}, timeout=_TIMEOUT, return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if output not in finished:
+                        error = f"pytest 执行超时 ({_TIMEOUT}s)" if not cancelled.is_set() else ""
+                        return ExecutionResult(error=error, duration_ms=int((time.monotonic() - t0) * 1000))
+                    stdout, stderr = output.result()
+                finally:
+                    stop.cancel()
+                    if not output.done():
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                        await output
+                counts = read_pytest_counts(Path(directory) / "result.xml")
+            finally:
+                cleanup, _, cleanup_stderr = await _docker_command("docker", "rm", "--force", container)
+                if cleanup:
+                    raise RuntimeError(
+                        "Docker could not remove the pytest container: "
+                        + cleanup_stderr.decode("utf-8", errors="replace")[:_MAX_OUTPUT]
+                    )
 
-        passed, failed = _parse_summary(stdout_str)
-
+        return_code = proc.returncode
+        assert return_code is not None
+        passed, failed = counts or (0, 0)
+        error = verification_error(return_code, counts)
         return ExecutionResult(
-            success=proc.returncode == 0,
-            return_code=proc.returncode or 0,
-            stdout=stdout_str,
-            stderr=stderr_str,
-            duration_ms=duration,
+            success=return_code == 0 and not error,
+            return_code=return_code,
+            stdout=stdout.decode("utf-8", errors="replace")[:_MAX_OUTPUT],
+            stderr=stderr.decode("utf-8", errors="replace")[:_MAX_OUTPUT],
+            duration_ms=int((time.monotonic() - t0) * 1000),
             passed=passed,
             failed=failed,
+            error=error,
         )
 
     @staticmethod
@@ -134,17 +174,14 @@ class DockerExecutionRunner(BaseExecutionRunner):
             return False
 
 
-def _parse_summary(output: str) -> tuple[int, int]:
-    """从 pytest 输出中解析 passed/failed 数量。"""
-    passed = 0
-    failed = 0
+async def _docker_process(*command: str) -> asyncio.subprocess.Process:
+    return await asyncio.create_subprocess_exec(
+        *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
 
-    m_passed = re.search(r"(\d+) passed", output)
-    m_failed = re.search(r"(\d+) failed", output)
 
-    if m_passed:
-        passed = int(m_passed.group(1))
-    if m_failed:
-        failed = int(m_failed.group(1))
-
-    return passed, failed
+async def _docker_command(*command: str) -> tuple[int, bytes, bytes]:
+    proc = await _docker_process(*command)
+    stdout, stderr = await proc.communicate()
+    assert proc.returncode is not None
+    return proc.returncode, stdout, stderr

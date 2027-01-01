@@ -3,7 +3,7 @@
 流程：
 1. 读取 evaluation/tasks.json
 2. 对每个任务：
-   a. 从 workspace_seed/ 复制到 workspace_eval/<task_id>/
+   a. 复制 workspace_seed 到本次评测独占的目录
    b. 创建 Agent，指向独立 workspace
    c. 执行 task prompt
    d. 用 LocalRunner 运行 pytest 验证
@@ -16,7 +16,10 @@ import json
 import logging
 import shutil
 import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Iterator
 
 from app.agent.trace import TraceEvent
 from app.evaluation.analyzer import analyze_error
@@ -70,21 +73,14 @@ class EvaluationRunner:
             data = json.load(f)
         return [EvalTask.from_dict(t) for t in data.get("tasks", [])]
 
-    def _prepare_workspace(self, task_id: str) -> Path:
-        """为单个任务准备独立 workspace：从 seed 复制到 eval 目录。"""
-        task_ws = self._eval_dir / task_id
-        # 清理旧的 workspace
-        if task_ws.exists():
-            shutil.rmtree(task_ws)
-        # 复制 seed
-        shutil.copytree(self._seed, task_ws)
-        return task_ws
-
-    def _cleanup_workspace(self, task_id: str) -> None:
-        """清理任务的独立 workspace。"""
-        task_ws = self._eval_dir / task_id
-        if task_ws.exists():
-            shutil.rmtree(task_ws)
+    @contextmanager
+    def _task_workspace(self) -> Iterator[Path]:
+        """Give each evaluation attempt its own workspace and cleanup."""
+        self._eval_dir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix="run-", dir=self._eval_dir) as directory:
+            workspace = Path(directory) / "workspace"
+            shutil.copytree(self._seed, workspace)
+            yield workspace
 
     def _build_agent_prompt(self, task: EvalTask) -> str:
         """Build the prompt passed to the agent for an eval task."""
@@ -182,10 +178,12 @@ class EvaluationRunner:
             agent_factory: 可调用对象，接受 workspace_root 和 max_tool_calls 参数返回 ReActAgent。
             baseline: 基线模式。
         """
-        task_ws = self._prepare_workspace(task.id)
+        resources = ExitStack()
         t0 = time.monotonic()
 
         try:
+            task_ws = resources.enter_context(self._task_workspace())
+            t0 = time.monotonic()
             # 根据难度设置工具调用预算
             max_calls = DIFFICULTY_BUDGET.get(task.difficulty, 20)
 
@@ -252,6 +250,7 @@ class EvaluationRunner:
                 tool_calls_count=tool_calls_count,
                 duration_ms=duration,
                 test_success=test_result.success,
+                error=test_result.error,
                 passed=test_result.passed,
                 failed=test_result.failed,
                 steps=steps,
@@ -301,7 +300,7 @@ class EvaluationRunner:
                 error=str(exc),
             )
         finally:
-            self._cleanup_workspace(task.id)
+            resources.close()
 
     async def _run_bare_llm(self, agent, task: EvalTask):
         """Bare LLM baseline — call LLM directly without tools or agent loop.

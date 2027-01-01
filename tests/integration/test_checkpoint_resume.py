@@ -475,8 +475,11 @@ def test_completed_verification_resume_does_not_rerun_tests(factory, passed):
 
 
 def test_evaluation_counts_only_actual_tool_events_across_resume(factory, tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
     from app.evaluation.runner import EvaluationRunner
     from app.evaluation.schema import EvalTask
+    from app.execution.base import ExecutionResult
 
     create, workspace, storage, sink, memory, _ = factory
     first, _, _ = create([call("read-1")], store=CrashAfterSave(storage, lambda cp: cp.status == "checkpointed" and cp.completed_tool_ids == ["read-1"]))
@@ -484,8 +487,8 @@ def test_evaluation_counts_only_actual_tool_events_across_resume(factory, tmp_pa
         asyncio.run(first.run("Inspect source", task_id="eval-resume"))
     second, _, _ = create([ChatResponse(content="Inspection complete")])
     runner = EvaluationRunner(workspace_seed=workspace, workspace_eval=tmp_path / "eval")
-    monkeypatch.setattr(runner, "_prepare_workspace", lambda task_id: workspace)
-    runner._runner.run_pytest = AsyncMock(return_value=SimpleNamespace(success=True, passed=1, failed=0))
+    monkeypatch.setattr(runner, "_task_workspace", lambda: nullcontext(workspace))
+    runner._runner.run_pytest = AsyncMock(return_value=ExecutionResult(success=True, passed=1, failed=0))
     monkeypatch.setattr("app.evaluation.runner.get_memory_manager", lambda: memory)
     adapter = SimpleNamespace(run=lambda task, task_id: second.resume_task(task_id))
     task = EvalTask(id="eval-resume", name="resume", difficulty="easy", category="review", task="Inspect source")

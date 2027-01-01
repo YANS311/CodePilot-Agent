@@ -182,11 +182,8 @@ async def replay_task(task_id: str) -> EvalResult:
 
     print(f"Replaying: {task_id} ({task.name})")
 
-    # 准备 workspace
-    task_ws = runner._prepare_workspace(task.id)
-    t0 = time.monotonic()
-
-    try:
+    with runner._task_workspace() as task_ws:
+        t0 = time.monotonic()
         # 根据难度设置工具调用预算
         from app.evaluation.runner import DIFFICULTY_BUDGET
         max_calls = DIFFICULTY_BUDGET.get(task.difficulty, 20)
@@ -206,6 +203,7 @@ async def replay_task(task_id: str) -> EvalResult:
             tool_calls_count=agent_result.tool_calls_count,
             duration_ms=duration,
             test_success=test_result.success,
+            error=test_result.error,
             passed=test_result.passed,
             failed=test_result.failed,
         )
@@ -224,9 +222,6 @@ async def replay_task(task_id: str) -> EvalResult:
         print(f"  Trace:  {md_path}")
 
         return eval_result
-
-    finally:
-        runner._cleanup_workspace(task.id)
 
 
 async def main() -> None:
