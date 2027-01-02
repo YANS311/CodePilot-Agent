@@ -123,6 +123,7 @@ class StdioTransport(BaseTransport):
         self._request_counter = 0
         self._pending_requests: Dict[Union[int, str], asyncio.Future[Any]] = {}
         self._reader_task: Optional[asyncio.Task[None]] = None
+        self._close_lock = asyncio.Lock()
         self._is_closed = False
 
     async def start(self) -> None:
@@ -199,7 +200,9 @@ class StdioTransport(BaseTransport):
                 logger.warning("Error in MCP stdio read loop: %s", exc)
                 break
 
-        # 进程退出或异常，取消所有未决请求
+        self._fail_pending_requests()
+
+    def _fail_pending_requests(self) -> None:
         for fut in self._pending_requests.values():
             if not fut.done():
                 fut.set_exception(RuntimeError("MCP stdio process closed unexpectedly"))
@@ -213,24 +216,30 @@ class StdioTransport(BaseTransport):
         self._request_counter += 1
         req_id = self._request_counter
         req = JSONRPCRequest(id=req_id, method=method, params=params)
+        msg_bytes = req.model_dump_json().encode("utf-8") + b"\n"
 
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[Any] = loop.create_future()
         self._pending_requests[req_id] = fut
 
-        msg_bytes = req.model_dump_json().encode("utf-8") + b"\n"
         try:
-            self._process.stdin.write(msg_bytes)
-            await self._process.stdin.drain()
-        except Exception as exc:
-            self._pending_requests.pop(req_id, None)
-            raise RuntimeError(f"向 MCP 服务写入数据失败: {exc}") from exc
+            try:
+                self._process.stdin.write(msg_bytes)
+                await self._process.stdin.drain()
+            except Exception as exc:
+                raise RuntimeError(f"向 MCP 服务写入数据失败: {exc}") from exc
 
-        try:
-            return await asyncio.wait_for(fut, timeout=timeout)
-        except asyncio.TimeoutError:
+            try:
+                return await asyncio.wait_for(fut, timeout=timeout)
+            except asyncio.TimeoutError as exc:
+                raise asyncio.TimeoutError(f"MCP 请求 '{method}' 超时 (Timeout: {timeout}s)") from exc
+        finally:
             self._pending_requests.pop(req_id, None)
-            raise asyncio.TimeoutError(f"MCP 请求 '{method}' 超时 (Timeout: {timeout}s)")
+            if fut.done() and not fut.cancelled():
+                # A reader failure may arrive while drain is unwinding.
+                fut.exception()
+            else:
+                fut.cancel()
 
     async def send_notification(self, method: str, params: Optional[Dict[str, Any]] = None) -> None:
         """发送通知。"""
@@ -246,24 +255,47 @@ class StdioTransport(BaseTransport):
 
     async def close(self) -> None:
         """关闭子进程与读取任务。"""
-        self._is_closed = True
-        if self._reader_task and not self._reader_task.done():
-            self._reader_task.cancel()
+        async with self._close_lock:
+            self._is_closed = True
+            reader = self._reader_task
+            if reader is not None:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+                self._reader_task = None
+            self._fail_pending_requests()
 
-        if self._process is not None:
-            try:
-                if self._process.stdin and not self._process.stdin.is_closing():
-                    self._process.stdin.close()
-                self._process.terminate()
+            process = self._process
+            if process is not None:
+                if process.stdin and not process.stdin.is_closing():
+                    process.stdin.close()
                 try:
-                    await asyncio.wait_for(self._process.wait(), timeout=2.0)
+                    process.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await self._wait_for_process(process)
                 except asyncio.TimeoutError:
-                    self._process.kill()
-                    await self._process.wait()
-            except Exception as exc:
-                logger.debug("Error closing MCP process: %s", exc)
-            finally:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                    await self._wait_for_process(process)
+                # Keep ownership when shutdown fails so it can be retried.
                 self._process = None
+
+    @staticmethod
+    async def _wait_for_process(process: asyncio.subprocess.Process) -> None:
+        # A subprocess can exit while pipe backpressure delays its transport's
+        # completion. Drain the now-unowned streams without buffering output.
+        async def drain(stream: asyncio.StreamReader | None) -> None:
+            if stream is not None:
+                while await stream.read(65536):
+                    pass
+
+        await asyncio.wait_for(
+            asyncio.gather(process.wait(), drain(process.stdout), drain(process.stderr)),
+            timeout=2.0,
+        )
 
 
 class SSETransport(BaseTransport):

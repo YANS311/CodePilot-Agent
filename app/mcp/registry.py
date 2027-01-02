@@ -10,6 +10,7 @@ import asyncio
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
+from weakref import WeakValueDictionary
 
 from pydantic import BaseModel, Field
 
@@ -189,13 +190,15 @@ class MCPRegistry:
         self._configs: Dict[str, MCPServerConfig] = {}
         self._clients: Dict[str, MCPClient] = {}
         self._tools: Dict[str, MCPTool] = {}
+        self._lifecycle_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+    def _lifecycle_lock(self, name: str) -> asyncio.Lock:
+        return self._lifecycle_locks.setdefault(name, asyncio.Lock())
 
     def register_server(self, config: MCPServerConfig) -> MCPClient:
         """注册并创建 MCPClient（未连接状态）。"""
         if config.name in self._configs:
             raise ValueError(f"MCP Server '{config.name}' 已存在")
-
-        self._configs[config.name] = config
 
         if config.transport == "stdio":
             if not config.command:
@@ -218,6 +221,7 @@ class MCPRegistry:
             raise ValueError(f"不支持的传输协议: {config.transport}")
 
         client = MCPClient(transport=transport, client_name="CodePilot-Agent")
+        self._configs[config.name] = config
         self._clients[config.name] = client
         return client
 
@@ -259,12 +263,34 @@ class MCPRegistry:
             data = json.load(f)
         return self.load_from_dict(data)
 
-    def unregister_server(self, name: str) -> None:
-        """注销 MCP Server。"""
-        self._configs.pop(name, None)
-        self._clients.pop(name, None)
-        # 移除该 server 关联的 tools
-        self._tools = {k: t for k, t in self._tools.items() if t.server_name != name}
+    async def unregister_server(self, name: str) -> bool:
+        """Close and unregister the current owner. Keep it registered if close fails."""
+        async with self._lifecycle_lock(name):
+            if name not in self._clients:
+                return False
+            await self._remove_server(name)
+            return True
+
+    async def _remove_server(self, name: str) -> None:
+        await self._disconnect_server(name)
+        del self._clients[name]
+        del self._configs[name]
+
+    async def replace_server(self, config: MCPServerConfig) -> List[MCPTool]:
+        """Install a connected owner only after closing any owner of this name."""
+        name = config.name
+        async with self._lifecycle_lock(name):
+            if name in self._clients:
+                await self._remove_server(name)
+            self.register_server(config)
+            try:
+                return await self._connect_server(name)
+            except (Exception, asyncio.CancelledError):
+                try:
+                    await self._remove_server(name)
+                except Exception:
+                    logger.exception("Failed to clean up MCP server '%s'", name)
+                raise
 
     def get_client(self, name: str) -> Optional[MCPClient]:
         """获取指定名称的 MCPClient。"""
@@ -284,6 +310,10 @@ class MCPRegistry:
 
     async def connect_server(self, name: str) -> List[MCPTool]:
         """连接单个 MCP Server，执行握手并拉取工具列表转化为 MCPTool。"""
+        async with self._lifecycle_lock(name):
+            return await self._connect_server(name)
+
+    async def _connect_server(self, name: str) -> List[MCPTool]:
         client = self._clients.get(name)
         if client is None:
             raise ValueError(f"未找到已注册的 MCP Server: '{name}'")
@@ -350,6 +380,10 @@ class MCPRegistry:
 
     async def disconnect_server(self, name: str) -> None:
         """断开指定 MCP Server 连接并释放资源。"""
+        async with self._lifecycle_lock(name):
+            await self._disconnect_server(name)
+
+    async def _disconnect_server(self, name: str) -> None:
         client = self._clients.get(name)
         if client:
             await client.close()
@@ -358,12 +392,11 @@ class MCPRegistry:
 
     async def disconnect_all(self) -> None:
         """断开所有已连接的 MCP Server。"""
-        for name, client in self._clients.items():
+        for name in list(self._clients):
             try:
-                await client.close()
+                await self.disconnect_server(name)
             except Exception as exc:
                 logger.debug("Error disconnecting MCP client '%s': %s", name, exc)
-        self._tools.clear()
 
     def get_tools_metadata(self) -> List[Dict[str, Any]]:
         """导出所有 MCP 工具的元数据描述。"""
