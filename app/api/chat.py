@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 import logging
+from uuid import uuid4
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
-from app.agent.react_agent import ReActAgent
+from app.agent.react_agent import AgentRunResult, ReActAgent
 from app.core.config import settings
 from app.api.upload import _resolve_workspace_id
 from app.core.llm_client import LLMClient
@@ -186,57 +187,35 @@ async def run_demo(req: DemoRequest):
     )
 
 
-@router.post("/chat", response_model=ChatResponse, responses={500: {"model": ErrorResponse}})
+_WORKSPACE_BUSY = "Workspace is busy; retry after the current task completes."
+
+
+class _WorkspaceBusy(Exception):
+    """The in-process workspace owner is already executing a task."""
+
+
+async def _run_workspace_task(workspace: str, task: str) -> AgentRunResult:
+    lock_mgr = get_lock_manager()
+    if lock_mgr.is_locked(workspace):
+        raise _WorkspaceBusy
+    task_id = uuid4().hex
+    # Both routes come through here. An unheld lock is acquired without yielding.
+    await lock_mgr.acquire(workspace, task_id, task_prompt=task)
+    try:
+        return await _build_agent(workspace_root=workspace).run(task)
+    finally:
+        lock_mgr.release(workspace, task_id)
+
+
+@router.post(
+    "/chat", response_model=ChatResponse,
+    responses={409: {"description": "Workspace is busy"}, 500: {"model": ErrorResponse}},
+)
 async def chat(req: ChatRequest) -> ChatResponse:
     """执行编码任务，返回完整结果。"""
-    import uuid as _uuid
-
     ws = str(_resolve_workspace_id(req.workspace_id))
-    lock_mgr = get_lock_manager()
-    task_id = _uuid.uuid4().hex[:8]
-
-    # Check lock status
-    status = lock_mgr.get_status(ws)
-    if status["status"] == "locked":
-        # Already running — queue this request
-        import asyncio as _asyncio
-        loop = _asyncio.get_event_loop()
-
-        async def _queued_task():
-            entry = await lock_mgr.wait_in_queue(
-                ws, task_id, user_id="default", task_prompt=req.task,
-            )
-            try:
-                agent = _build_agent(workspace_root=ws)
-                result = await agent.run(req.task)
-                return result
-            finally:
-                lock_mgr.release(ws, task_id)
-
-        # For now, return queued status (non-blocking)
-        # In production, this would be a WebSocket or SSE subscription
-        return ChatResponse(
-            answer="",
-            tool_calls_count=0,
-            tool_results=[],
-            messages=[],
-            thoughts=[],
-            steps=[],
-            security_warnings=[],
-            evidence=[],
-            confidence=0.0,
-            mode="queued",
-            metrics={"status": "queued", "queue_position": status["queue_length"] + 1},
-            execution_trace=[],
-            tools_used=[],
-        )
-
-    # Acquire lock and execute
     try:
-        await lock_mgr.acquire(ws, task_id, user_id="default", task_prompt=req.task)
-
-        agent = _build_agent(workspace_root=ws)
-        result = await agent.run(req.task)
+        result = await _run_workspace_task(ws, req.task)
 
         # D23: format through unified output layer
         from app.router.intent_router import get_intent_router, INTENT_REPO
@@ -291,11 +270,11 @@ async def chat(req: ChatRequest) -> ChatResponse:
             execution_trace=[s.to_dict() for s in unified.execution_trace],
             tools_used=unified.tools_used,
         )
+    except _WorkspaceBusy:
+        raise HTTPException(status_code=409, detail=_WORKSPACE_BUSY) from None
     except Exception as exc:
         logger.exception("Chat request failed")
-        raise HTTPException(status_code=500, detail=str(exc))
-    finally:
-        lock_mgr.release(ws, task_id)
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @router.post("/chat/stream")
@@ -309,8 +288,7 @@ async def chat_stream(req: ChatRequest):
 
         try:
             ws = str(_resolve_workspace_id(req.workspace_id))
-            agent = _build_agent(workspace_root=ws)
-            result = await agent.run(req.task)
+            result = await _run_workspace_task(ws, req.task)
 
             # 逐个发送 tool_results
             for tr in result.tool_results:
@@ -326,6 +304,8 @@ async def chat_stream(req: ChatRequest):
                 "tool_calls_count": result.tool_calls_count,
             })
 
+        except _WorkspaceBusy:
+            yield _sse_event("error", {"code": "workspace_busy", "error": _WORKSPACE_BUSY})
         except Exception as exc:
             logger.exception("Stream chat failed")
             yield _sse_event("error", {"error": str(exc)})
