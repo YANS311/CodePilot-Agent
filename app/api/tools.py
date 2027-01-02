@@ -125,11 +125,7 @@ async def list_mcp_servers() -> Dict[str, Any]:
 async def connect_mcp_server(config: MCPServerConfig) -> Dict[str, Any]:
     """动态注册并连接 MCP Server，拉取工具挂载至系统。"""
     try:
-        if config.name in mcp_registry._configs:
-            mcp_registry.unregister_server(config.name)
-
-        mcp_registry.register_server(config)
-        tools = await mcp_registry.connect_server(config.name)
+        tools = await mcp_registry.replace_server(config)
         return {
             "status": "connected",
             "server": config.name,
@@ -143,9 +139,13 @@ async def connect_mcp_server(config: MCPServerConfig) -> Dict[str, Any]:
 @router.delete("/api/mcp/servers/{name}")
 async def disconnect_mcp_server(name: str) -> Dict[str, Any]:
     """断开并注销指定的 MCP Server。"""
-    if name not in mcp_registry._configs:
+    try:
+        removed = await mcp_registry.unregister_server(name)
+    except Exception as exc:
+        logger.exception("Failed to disconnect MCP server '%s'", name)
+        raise HTTPException(status_code=503, detail="MCP server could not be closed") from exc
+    if not removed:
         raise HTTPException(status_code=404, detail=f"MCP Server '{name}' not found")
-    mcp_registry.unregister_server(name)
     return {"status": "unregistered", "server": name}
 
 
